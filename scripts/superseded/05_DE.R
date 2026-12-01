@@ -301,6 +301,84 @@ ggsave(file.path(out_dir, "replicate_vs_null_by_plate.png"), p_rep, width = 8, h
       else "-> position effect is negligible: USE_POSITION <- FALSE is fine\n")
 }
 
+
+# Compare models with and without spatial terms
+# Uses the same normalized logCPM values for both models.
+
+design_B <- model.matrix(
+  ~ genotype_class + plate + session,
+  data = meta
+)
+
+design_C <- model.matrix(
+  ~ genotype_class + plate + session +
+    door + depth_s1 + depth_s2 + depth_s3,
+  data = meta
+)
+
+# Fit both models to the same normalized expression matrix
+fit_B <- limma::lmFit(logcpm, design_B)
+fit_C <- limma::lmFit(logcpm, design_C)
+
+
+# Compare models with and without spatial terms
+# logcpm is the normalized log-CPM expression matrix.
+
+fit_B <- limma::lmFit(logcpm, design_B)
+fit_C <- limma::lmFit(logcpm, design_C)
+
+
+# Calculate residual sums of squares for each gene
+rss_B <- rowSums(
+  (logcpm - fit_B$coefficients %*% t(design_B))^2
+)
+
+rss_C <- rowSums(
+  (logcpm - fit_C$coefficients %*% t(design_C))^2
+)
+
+# Joint F-test for the added spatial terms
+df_num <- qr(design_C)$rank - qr(design_B)$rank
+df_den <- nrow(design_C) - qr(design_C)$rank
+
+F_stat <- pmax(0, (rss_B - rss_C) / df_num) /
+  (rss_C / df_den)
+
+spatial_p <- pf(F_stat, df_num, df_den, lower.tail = FALSE)
+
+spatial_summary <- data.frame(
+  gene = rownames(logcpm),
+  spatial_F = F_stat,
+  spatial_p = spatial_p,
+  spatial_FDR = p.adjust(spatial_p, method = "BH")
+)
+
+cat(
+  "Genes with spatial-term FDR < 0.05:",
+  sum(spatial_summary$spatial_FDR < 0.05, na.rm = TRUE),
+  "of", nrow(spatial_summary), "\n"
+)
+
+summary(spatial_summary$spatial_FDR)
+
+write.csv(
+  spatial_summary,
+  file.path(out_dir, "spatial_model_comparison.csv"),
+  row.names = FALSE
+)
+
+# Proportion of residual variation explained by adding spatial terms
+spatial_R2 <- (rss_B - rss_C) / rss_B
+
+summary(spatial_R2)
+
+quantile(
+  spatial_R2,
+  probs = c(0, 0.25, 0.5, 0.75, 0.9, 0.99),
+  na.rm = TRUE
+)
+
+
 # ---- 4. class contrasts: RIL vs B73, NIL vs B73, RIL vs NIL -------------------------
 # Wells of the same genotype are not independent, so genotype is a blocking factor
 # (duplicateCorrelation). Interpretation:
@@ -343,6 +421,626 @@ p_vol <- ggplot(class_res, aes(logFC, -log10(FDR))) +
   labs(x = "log2 fold change", y = "-log10(FDR)",
        title = "Class contrasts (plate + chamber session adjusted; candidate genes in red)")
 ggsave(file.path(out_dir, "volcano_class_contrasts.png"), p_vol, width = 11, height = 4.5, dpi = 300)
+
+
+# ---- 4b. Compare models with and without spatial terms ----
+
+# Model B: genotype class + plate + chamber session
+design_B <- drop_ne(
+  model.matrix(
+    ~ 0 + genotype_class + plate + session,
+    data = meta
+  )
+)
+colnames(design_B) <- sub("^genotype_class", "", colnames(design_B))
+
+# Model C: Model B + door + nonlinear depth terms
+design_C <- drop_ne(
+  model.matrix(
+    ~ 0 + genotype_class + plate + session +
+      door + depth_s1 + depth_s2 + depth_s3,
+    data = meta
+  )
+)
+colnames(design_C) <- sub("^genotype_class", "", colnames(design_C))
+
+# Confirm both models are estimable
+stopifnot(qr(design_B)$rank == ncol(design_B))
+stopifnot(qr(design_C)$rank == ncol(design_C))
+
+# Use the same subset of genes to estimate correlation in both models
+set.seed(42)
+dc_idx <- sample(nrow(y), min(2000, nrow(y)))
+
+fit_class_model <- function(design, model_name) {
+  v <- voom(y, design, plot = FALSE)
+
+  rho <- duplicateCorrelation(
+    v[dc_idx, ],
+    design,
+    block = meta$genotype
+  )$consensus.correlation
+
+  v <- voom(
+    y, design,
+    block = meta$genotype,
+    correlation = rho,
+    plot = FALSE
+  )
+
+  rho <- duplicateCorrelation(
+    v[dc_idx, ],
+    design,
+    block = meta$genotype
+  )$consensus.correlation
+
+  cat(model_name, "within-genotype correlation:", rho, "\n")
+
+  fit <- lmFit(
+    v, design,
+    block = meta$genotype,
+    correlation = rho
+  )
+
+  cm <- makeContrasts(
+    RIL_vs_B73 = ril - b73,
+    NIL_vs_B73 = nil - b73,
+    RIL_vs_NIL = ril - nil,
+    levels = design
+  )
+
+  fit <- eBayes(contrasts.fit(fit, cm))
+
+  results <- do.call(rbind, lapply(colnames(cm), function(cn) {
+    tt <- topTable(fit, coef = cn, number = Inf, sort.by = "none")
+
+    data.frame(
+      gene_id = rownames(tt),
+      contrast = cn,
+      logFC = tt$logFC,
+      PValue = tt$P.Value,
+      FDR = tt$adj.P.Val
+    )
+  }))
+
+  results$model <- model_name
+  results
+}
+
+# Fit both models
+results_B <- fit_class_model(design_B, "Model_B")
+results_C <- fit_class_model(design_C, "Model_C")
+
+# Save separate results without overwriting existing files
+write.csv(
+  results_B,
+  file.path(out_dir, "class_contrasts_model_B.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  results_C,
+  file.path(out_dir, "class_contrasts_model_C.csv"),
+  row.names = FALSE
+)
+
+# Compare fold changes and significant-gene overlap
+comparison <- merge(
+  results_B,
+  results_C,
+  by = c("gene_id", "contrast"),
+  suffixes = c("_B", "_C")
+)
+
+comparison_summary <- do.call(
+  rbind,
+  lapply(split(comparison, comparison$contrast), function(d) {
+    sig_B <- d$FDR_B < fdr_cut
+    sig_C <- d$FDR_C < fdr_cut
+
+    data.frame(
+      contrast = d$contrast[1],
+      significant_B = sum(sig_B, na.rm = TRUE),
+      significant_C = sum(sig_C, na.rm = TRUE),
+      significant_in_both = sum(sig_B & sig_C, na.rm = TRUE),
+      fold_change_correlation = cor(
+        d$logFC_B, d$logFC_C,
+        use = "complete.obs"
+      )
+    )
+  })
+)
+
+print(comparison_summary, row.names = FALSE)
+
+write.csv(
+  comparison_summary,
+  file.path(out_dir, "model_B_vs_C_summary.csv"),
+  row.names = FALSE
+)
+
+
+### checking for changed terms
+comparison$significant_B <- comparison$FDR_B < fdr_cut
+comparison$significant_C <- comparison$FDR_C < fdr_cut
+
+change_summary <- do.call(
+  rbind,
+  lapply(split(comparison, comparison$contrast), function(d) {
+    data.frame(
+      contrast = d$contrast[1],
+      lost_significance = sum(
+        d$significant_B & !d$significant_C,
+        na.rm = TRUE
+      ),
+      gained_significance = sum(
+        !d$significant_B & d$significant_C,
+        na.rm = TRUE
+      )
+    )
+  })
+)
+
+print(change_summary, row.names = FALSE)
+
+#### more checking for changes
+
+# Examine genes that lost significance in RIL vs NIL
+lost_ril_nil <- subset(
+  comparison,
+  contrast == "RIL_vs_NIL" &
+    FDR_B < fdr_cut &
+    FDR_C >= fdr_cut
+)
+
+# Compare the magnitude of fold changes between models
+lost_ril_nil$abs_logFC_B <- abs(lost_ril_nil$logFC_B)
+lost_ril_nil$abs_logFC_C <- abs(lost_ril_nil$logFC_C)
+
+cat("Genes that lost significance:", nrow(lost_ril_nil), "\n\n")
+
+cat("Absolute log2 fold change, Model B:\n")
+print(summary(lost_ril_nil$abs_logFC_B))
+
+cat("\nAbsolute log2 fold change, Model C:\n")
+print(summary(lost_ril_nil$abs_logFC_C))
+
+cat("\nFDR, Model B:\n")
+print(summary(lost_ril_nil$FDR_B))
+
+cat("\nFDR, Model C:\n")
+print(summary(lost_ril_nil$FDR_C))
+
+cat("\nMedian absolute fold-change difference (C minus B):\n")
+print(median(
+  lost_ril_nil$abs_logFC_C - lost_ril_nil$abs_logFC_B,
+  na.rm = TRUE
+))
+
+# Save the genes for closer inspection
+write.csv(
+  lost_ril_nil,
+  file.path(out_dir, "RIL_vs_NIL_genes_lost_significance.csv"),
+  row.names = FALSE
+)
+
+
+########################################################################
+#Checking PCA before and after effects, and B73 pairwise correlations 
+
+
+# ---- PCA: before vs. after spatial adjustment ---------------------------
+# Purpose:
+#   Compare normalized expression before and after removing row/column
+#   effects for visualization and QC.
+#
+# Important:
+#   This does NOT replace the DE model or modify the counts used for DE.
+#   Genotype class, plate, and session effects are preserved.
+
+# ============================================================
+# PCA BEFORE AND AFTER TECHNICAL + SPATIAL ADJUSTMENT
+# Visualization only; formal DE uses the original count data
+# ============================================================
+
+# 1. Normalized log-CPM expression
+logcpm <- edgeR::cpm(y, log = TRUE, prior.count = 2)
+
+# 2. Align metadata with expression matrix
+rownames(meta) <- meta$sample_id
+
+stopifnot(all(colnames(logcpm) %in% rownames(meta)))
+meta <- meta[colnames(logcpm), , drop = FALSE]
+stopifnot(all(colnames(logcpm) == rownames(meta)))
+
+# 3. Preserve genotype-class differences
+preserve_design <- model.matrix(
+  ~ genotype_class,
+  data = meta
+)
+
+# 4. Define technical effects to remove
+# Plate and session are treated as technical variables here.
+technical_covars <- model.matrix(
+  ~ plate + session,
+  data = meta
+)[, -1, drop = FALSE]
+
+# Add modeled spatial trends
+spatial_covars <- cbind(
+  technical_covars,
+  door = meta$door,
+  meta[, c("depth_s1", "depth_s2", "depth_s3"), drop = FALSE]
+)
+
+# 5. Remove modeled technical and spatial effects
+# while preserving genotype-class differences
+logcpm_spatial_adj <- limma::removeBatchEffect(
+  logcpm,
+  covariates = spatial_covars,
+  design = preserve_design
+)
+
+# 6. Select the same 2,000 variable genes before and after
+gene_var <- apply(logcpm, 1, var, na.rm = TRUE)
+top_n <- min(2000, length(gene_var))
+top_genes <- names(
+  sort(gene_var, decreasing = TRUE)
+)[seq_len(top_n)]
+
+# 7. Calculate PCA before and after adjustment
+pca_before <- prcomp(
+  t(logcpm[top_genes, , drop = FALSE]),
+  center = TRUE,
+  scale. = FALSE
+)
+
+pca_after <- prcomp(
+  t(logcpm_spatial_adj[top_genes, , drop = FALSE]),
+  center = TRUE,
+  scale. = FALSE
+)
+
+# 8. Prepare plotting data
+make_pca_df <- function(pca, stage) {
+  variance <- 100 * pca$sdev^2 / sum(pca$sdev^2)
+  samples <- rownames(pca$x)
+
+  data.frame(
+    sample = samples,
+    PC1 = pca$x[, 1],
+    PC2 = pca$x[, 2],
+    stage = stage,
+    PC1_var = variance[1],
+    PC2_var = variance[2],
+    genotype_class = meta[samples, "genotype_class"],
+    plate = meta[samples, "plate"],
+    run = meta[samples, "run"]
+  )
+}
+
+pca_df <- rbind(
+  make_pca_df(pca_before, "Before adjustment"),
+  make_pca_df(pca_after, "After technical + spatial adjustment")
+)
+
+# 9. Plot side-by-side, colored by plate
+p_pca_spatial <- ggplot2::ggplot(
+  pca_df,
+  ggplot2::aes(
+    x = PC1,
+    y = PC2,
+    color = plate,
+    shape = genotype_class
+  )
+) +
+  ggplot2::geom_point(size = 2.5, alpha = 0.85) +
+  ggplot2::facet_wrap(~stage, scales = "free") +
+  ggplot2::labs(
+    title = "PCA before and after technical adjustment",
+    subtitle = paste(
+      "Top", top_n,
+      "variable genes; color = plate; shape = genotype class"
+    ),
+    x = "PC1",
+    y = "PC2",
+    color = "Plate",
+    shape = "Genotype class"
+  ) +
+  ggplot2::theme_bw() +
+  ggplot2::theme(
+    strip.text = ggplot2::element_text(face = "bold"),
+    plot.title = ggplot2::element_text(face = "bold")
+  )
+
+print(p_pca_spatial)
+
+# 10. Save PCA plot
+ggplot2::ggsave(
+  filename = file.path(
+    out_dir,
+    "PCA_before_after_technical_spatial_adjustment.png"
+  ),
+  plot = p_pca_spatial,
+  width = 12,
+  height = 5.5,
+  dpi = 300
+)
+
+# 11. Save adjusted expression matrix for visualization/QC
+saveRDS(
+  logcpm_spatial_adj,
+  file.path(out_dir, "logCPM_technical_spatial_adjusted.rds")
+)
+
+# 12. Summarize variance explained
+pca_variance <- data.frame(
+  stage = c("Before adjustment", "After technical + spatial adjustment"),
+  PC1_percent = c(
+    100 * pca_before$sdev[1]^2 / sum(pca_before$sdev^2),
+    100 * pca_after$sdev[1]^2 / sum(pca_after$sdev^2)
+  ),
+  PC2_percent = c(
+    100 * pca_before$sdev[2]^2 / sum(pca_before$sdev^2),
+    100 * pca_after$sdev[2]^2 / sum(pca_after$sdev^2)
+  )
+)
+
+print(pca_variance)
+
+write.csv(
+  pca_variance,
+  file.path(
+    out_dir,
+    "PCA_before_after_technical_spatial_variance.csv"
+  ),
+  row.names = FALSE
+)
+
+
+
+
+# ---- B73 check reproducibility: before vs. after spatial adjustment ----
+# Purpose:
+#   1. Compare B73 check expression profiles using pairwise correlations.
+#   2. Compare within-plate vs. between-plate similarity.
+#   3. Visualize whether spatial adjustment changes B73 similarity.
+#
+# This is a QC analysis, not a differential-expression test.
+
+# 1. Identify B73 check wells
+b73_idx <- tolower(as.character(meta$genotype_class)) == "b73"
+
+if (sum(b73_idx) < 3) {
+  stop("Fewer than 3 B73 check wells found. Check genotype_class labels.")
+}
+
+b73_samples <- rownames(meta)[b73_idx]
+
+# Use the SAME genes before and after adjustment
+# to make the comparison fair.
+b73_before <- logcpm[top_genes, b73_samples, drop = FALSE]
+b73_after  <- logcpm_spatial_adj[top_genes, b73_samples, drop = FALSE]
+
+# 2. Calculate pairwise Pearson correlations
+cor_before <- cor(
+  b73_before,
+  method = "pearson",
+  use = "pairwise.complete.obs"
+)
+
+cor_after <- cor(
+  b73_after,
+  method = "pearson",
+  use = "pairwise.complete.obs"
+)
+
+# Save correlation matrices
+write.csv(
+  cor_before,
+  file.path(out_dir, "B73_correlations_before_spatial_adjustment.csv")
+)
+
+write.csv(
+  cor_after,
+  file.path(out_dir, "B73_correlations_after_spatial_adjustment.csv")
+)
+
+# 3. Summarize unique pairwise correlations
+summarize_correlations <- function(cor_mat, stage) {
+  vals <- cor_mat[upper.tri(cor_mat)]
+
+  data.frame(
+    stage = stage,
+    n_pairs = length(vals),
+    mean_correlation = mean(vals, na.rm = TRUE),
+    median_correlation = median(vals, na.rm = TRUE),
+    min_correlation = min(vals, na.rm = TRUE),
+    max_correlation = max(vals, na.rm = TRUE)
+  )
+}
+
+b73_cor_summary <- rbind(
+  summarize_correlations(cor_before, "Before adjustment"),
+  summarize_correlations(cor_after, "After adjustment")
+)
+
+print(b73_cor_summary)
+
+write.csv(
+  b73_cor_summary,
+  file.path(out_dir, "B73_correlation_summary.csv"),
+  row.names = FALSE
+)
+
+# 4. Plot correlation matrices as heatmaps
+cor_to_long <- function(cor_mat, stage) {
+  d <- as.data.frame(as.table(cor_mat))
+  colnames(d) <- c("sample1", "sample2", "correlation")
+  d$stage <- stage
+  d
+}
+
+cor_long <- rbind(
+  cor_to_long(cor_before, "Before spatial adjustment"),
+  cor_to_long(cor_after, "After spatial adjustment")
+)
+
+p_b73_heatmap <- ggplot2::ggplot(
+  cor_long,
+  ggplot2::aes(x = sample1, y = sample2, fill = correlation)
+) +
+  ggplot2::geom_tile() +
+  ggplot2::facet_wrap(~stage) +
+  ggplot2::scale_fill_gradient(
+    low = "white",
+    high = "steelblue",
+    limits = c(-1, 1)
+  ) +
+  ggplot2::labs(
+    title = "B73 check expression similarity",
+    subtitle = "Pearson correlations across the same set of variable genes",
+    x = "B73 check",
+    y = "B73 check",
+    fill = "Pearson r"
+  ) +
+  ggplot2::theme_bw() +
+  ggplot2::theme(
+    axis.text.x = ggplot2::element_text(angle = 90, hjust = 1, size = 7),
+    axis.text.y = ggplot2::element_text(size = 7),
+    strip.text = ggplot2::element_text(face = "bold")
+  )
+
+print(p_b73_heatmap)
+
+ggplot2::ggsave(
+  file.path(out_dir, "B73_correlation_heatmaps_before_after.png"),
+  p_b73_heatmap,
+  width = 12,
+  height = 6,
+  dpi = 300
+)
+
+# 5. Compare within-plate vs. between-plate correlations
+make_pair_table <- function(cor_mat, stage) {
+  pair_idx <- which(upper.tri(cor_mat), arr.ind = TRUE)
+
+  pairs <- data.frame(
+    sample1 = colnames(cor_mat)[pair_idx[, 1]],
+    sample2 = colnames(cor_mat)[pair_idx[, 2]],
+    correlation = cor_mat[pair_idx],
+    stage = stage
+  )
+
+  # Match each sample to its plate
+  pairs$plate1 <- meta[pairs$sample1, "plate"]
+  pairs$plate2 <- meta[pairs$sample2, "plate"]
+
+  pairs$comparison <- ifelse(
+    pairs$plate1 == pairs$plate2,
+    "Within plate",
+    "Between plates"
+  )
+
+  pairs
+}
+
+b73_pairs <- rbind(
+  make_pair_table(cor_before, "Before spatial adjustment"),
+  make_pair_table(cor_after, "After spatial adjustment")
+)
+
+p_b73_plate <- ggplot2::ggplot(
+  b73_pairs,
+  ggplot2::aes(x = comparison, y = correlation)
+) +
+  ggplot2::geom_boxplot(outlier.shape = NA) +
+  ggplot2::geom_jitter(width = 0.12, alpha = 0.35, size = 1) +
+  ggplot2::facet_wrap(~stage) +
+  ggplot2::labs(
+    title = "B73 similarity within vs. between plates",
+    x = "",
+    y = "Pearson correlation"
+  ) +
+  ggplot2::theme_bw() +
+  ggplot2::theme(
+    axis.text.x = ggplot2::element_text(angle = 15, hjust = 1),
+    strip.text = ggplot2::element_text(face = "bold")
+  )
+
+print(p_b73_plate)
+
+ggplot2::ggsave(
+  file.path(out_dir, "B73_within_between_plate_correlations.png"),
+  p_b73_plate,
+  width = 10,
+  height = 5.5,
+  dpi = 300
+)
+
+# Save individual pairwise comparisons
+write.csv(
+  b73_pairs,
+  file.path(out_dir, "B73_pairwise_correlations_before_after.csv"),
+  row.names = FALSE
+)
+
+# 6. Print median correlations by stage and plate comparison
+plate_summary <- do.call(
+  rbind,
+  lapply(
+    split(b73_pairs, list(b73_pairs$stage, b73_pairs$comparison)),
+    function(d) {
+      data.frame(
+        stage = d$stage[1],
+        comparison = d$comparison[1],
+        n_pairs = nrow(d),
+        median_correlation = median(d$correlation, na.rm = TRUE),
+        mean_correlation = mean(d$correlation, na.rm = TRUE)
+      )
+    }
+  )
+)
+
+rownames(plate_summary) <- NULL
+print(plate_summary)
+
+write.csv(
+  plate_summary,
+  file.path(out_dir, "B73_within_between_plate_summary.csv"),
+  row.names = FALSE
+)
+
+
+
+# Pearson correlations across ALL samples, before and after adjustment
+cor_all_before <- cor(logcpm, method = "pearson", use = "pairwise.complete.obs")
+cor_all_after  <- cor(logcpm_spatial_adj, method = "pearson", use = "pairwise.complete.obs")
+
+# Summarize unique sample pairs (exclude self-correlations)
+all_before_vals <- cor_all_before[upper.tri(cor_all_before)]
+all_after_vals  <- cor_all_after[upper.tri(cor_all_after)]
+
+all_sample_cor_summary <- data.frame(
+  stage = c("Before adjustment", "After technical + spatial adjustment"),
+  median_r = c(median(all_before_vals, na.rm = TRUE),
+               median(all_after_vals, na.rm = TRUE)),
+  mean_r = c(mean(all_before_vals, na.rm = TRUE),
+             mean(all_after_vals, na.rm = TRUE)),
+  q25_r = c(quantile(all_before_vals, 0.25, na.rm = TRUE),
+            quantile(all_after_vals, 0.25, na.rm = TRUE)),
+  q75_r = c(quantile(all_before_vals, 0.75, na.rm = TRUE),
+            quantile(all_after_vals, 0.75, na.rm = TRUE))
+)
+
+print(all_sample_cor_summary)
+
+write.csv(
+  all_sample_cor_summary,
+  file.path(out_dir, "all_sample_correlation_summary.csv"),
+  row.names = FALSE
+)
+
 
 # ---- 5. per-line screens: each NIL / RIL vs B73 -----------------------------------
 # One limma-voom fit with every line as its own level (B73 = reference) + plate.

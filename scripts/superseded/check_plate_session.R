@@ -185,3 +185,50 @@ cat("\n--- Summary table ---\n")
 print(summary_table)
 
 cat("\nFinished. Outputs saved in data/processed/.\n")
+
+
+with(meta, table(plate, genotype_class))
+with(meta, table(session, genotype_class))
+
+# Compare genotype class and session composition
+X <- model.matrix(
+  ~ genotype_class + plate + session +
+    door + depth_s1 + depth_s2 + depth_s3,
+  data = meta
+)
+
+# How much information is available for each coefficient?
+cat("Design rank:", qr(X)$rank, "\n")
+cat("Design columns:", ncol(X), "\n")
+cat("Condition number:", kappa(X), "\n")
+
+# Inspect the genotype coefficients and session coefficients
+print(colnames(X))
+
+
+########
+cat("Design rank:", qr(X)$rank, "\n")
+cat("Design columns:", ncol(X), "\n")
+cat("Condition number:", kappa(X), "\n")
+
+# Check whether plate and session are associated
+# after accounting for genotype class
+X_no_plate <- model.matrix(
+  ~ genotype_class + session +
+    door + depth_s1 + depth_s2 + depth_s3,
+  data = meta
+)
+
+X_with_plate <- model.matrix(
+  ~ genotype_class + plate + session +
+    door + depth_s1 + depth_s2 + depth_s3,
+  data = meta
+)
+
+cat("Rank without plate:", qr(X_no_plate)$rank, "\n")
+cat("Rank with plate:", qr(X_with_plate)$rank, "\n")
+cat(
+  "Additional independent dimensions from plate:",
+  qr(X_with_plate)$rank - qr(X_no_plate)$rank,
+  "\n"
+)

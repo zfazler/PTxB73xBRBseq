@@ -1,274 +1,137 @@
-# STARsolo pipeline — quick-start guide
+# Pipeline: running PTxB73xBRBseq end to end
 
-End-to-end guide for running the BRB-seq preprocessing pipeline
-(fastq → UMI-collapsed count matrix) on an LSF HPC.
-
-Sections:
-
-1. [Prerequisites](#1-prerequisites) — one-time setup, check before you start
-2. [Cold start](#2-cold-start-first-run-ever-or-new-user-on-hpc) — from a clean HPC clone
-3. [Adding new samples](#3-adding-new-samples-warm-start) — most common ongoing workflow
-4. [Rerunning one pool](#4-rerunning-just-one-pool) — after a script edit, or a specific pool failed
-5. [Troubleshooting](#5-troubleshooting) — common failure modes
-
----
-
-## 1. Prerequisites
-
-Check each once. Only re-check if something changed since last time.
-
-### 1a. Conda env with STAR, Trimmomatic, samtools, R
+Project root on Hazel: `/rsstu/users/r/rrellan/CERCA-Cold/PTxB73xBRBseq`.
+Run everything from the project root unless noted. Activate the conda env before
+submitting jobs:
 
 ```bash
 module load conda
-source "$(conda info --base)/etc/profile.d/conda.sh"
-conda activate /path/to/env
-which STAR trimmomatic samtools Rscript
-STAR --version    # STARsolo needs 2.7.11b or newer
+conda activate /usr/local/usrapps/maize/zglover/brbseq_environment/env
+cd /rsstu/users/r/rrellan/CERCA-Cold/PTxB73xBRBseq
 ```
 
-If any of those `which` calls prints "no X in ...", install it into the env:
-```bash
-conda install -p /path/to/env -c bioconda -c conda-forge <missing_tool>
-```
+> **Fix before rerunning preprocessing:** the wrappers in `batch/` still come from the BZea
+> template. All three use `#BSUB -q sara` and the conda env `/usr/local/usrapps/maize/hdpil/hdpil`,
+> and they call `../scripts/…`, so they must be submitted from inside `batch/`.
+> `q_04_merge_pools.sh` also `cd`s into the old `hannah/BZeaBRBseq` path and points
+> `STARSOLO_ROOT` at `hannah/starsolo`; change both to this project before using it
+> (or run `Rscript scripts/04_merge_pools.R` directly from the project root).
 
-### 1b. STAR index present
+## 1. Inputs
 
-```bash
-ls -la /path/to/STAR_index/
-```
-Should show `Genome`, `SA`, `SAindex`, `genomeParameters.txt`, `chrLength.txt`, etc. If empty or the key files are missing, the index needs to be built (~1 h, one-time). Build with `STAR --runMode genomeGenerate` from the reference fasta + gtf.
+| File | Tracked? | Notes |
+|---|---|---|
+| Raw pool FASTQs (`PT_B73_Cold_P{1..4}_..._L1_{1,2}.fq.gz`) | no | Novogene delivery |
+| `data/barcodes.txt` | yes | Kit barcodes in **row** order (A01, A02, …) |
+| `data/metadata.csv` | yes | Corrected metadata: `sample_id, …, genotype, …, plate_pos, plate, run, experimental_group, row, column` |
+| `data/starsolo/barcode_whitelist.txt`, `pool_N_barcode_map.tsv` | yes | From step 2; **column-order** mapping |
+| STAR index | no | `/rsstu/users/r/rrellan/sara/ref/STAR_index` (B73 v5) |
 
-### 1c. Raw pool fastqs present
-
-```bash
-ls -la /path/to/raw_pools/*_R{1,2}_*.fastq.gz
-```
-One R1 and one R2 per pool, each multi-GB. If any are missing you need the sequencer output.
-
-### 1d. Metadata matches raw fastqs
-
-`data/metadata.csv` must have `sample_id`, `plate_pos`, `plate` columns and cover every well you sequenced. Check that plate counts look right for your kit:
-```bash
-awk -F',' 'NR>1 {print $10}' data/metadata.csv | sort | uniq -c
-```
-
-### 1e. batch/logs directory
+## 2. Barcode maps (once, or when metadata changes)
 
 ```bash
-cd <repo>/batch
-ls -d logs || mkdir logs
-```
-
----
-
-## 2. Cold start (first run ever, or new user on HPC)
-
-Assumes: prerequisites all pass, but no pipeline outputs exist yet. The pipeline as written handles 4 pools; edit the pool-count logic (see §3) if you have a different number.
-
-### 2a. Build the STARsolo barcode files (LOCAL or HPC)
-
-Runs in seconds. Only needs to happen once per sample set (redo when new samples get added and metadata changes).
-
-```bash
-cd <repo>
 Rscript scripts/02_prepare_barcodes.R
 ```
+Writes the whitelist and per-pool `sample_id ↔ barcode` maps to `data/starsolo/`.
+Barcodes are assigned to wells in **column order** (plates were loaded by column).
 
-Expected output (per pool):
-```
-Wrote data/starsolo/barcode_whitelist.txt (<N> barcodes)
-Wrote data/starsolo/pool_1_barcode_map.tsv (<N> samples)
-Wrote data/starsolo/pool_2_barcode_map.tsv (<N> samples)
-...
-```
-
-Commit + push so the files travel via git:
-```bash
-git add data/starsolo/
-git commit -m "STARsolo barcode files"
-git push
-```
-
-### 2b. Trim all pools (HPC, LSF array)
-
-Trimmomatic PE trims the R2 overshoot for long-read sequencing (150 PE and up). All pools in parallel:
+## 3. Trimming (Trimmomatic)
 
 ```bash
-cd batch
-bsub -J "trim[1-4]" < q_02b_trim.sh
-bjobs -w
+cd batch && bsub -J "trim[1-4]" < q_02b_trim.sh && cd ..
 ```
+`scripts/02b_trim_pools.sh` runs Trimmomatic PE (ILLUMINACLIP 2:30:10, LEADING:3,
+TRAILING:3, SLIDINGWINDOW:4:15, MINLEN:28) and writes `trimmed/pool_N_R{1,2}.fastq.gz`
+and `trimmed/pool_N_trim.log`. Note: the adapter file is `NexteraPE-PE.fa`; confirm this
+matches the BRB-seq adapters before the next run.
 
-Runtime scales with pool size. When all pools show DONE:
-```bash
-# quick per-pool trim summary
-for p in 1 2 3 4; do
-  echo "=== pool $p ==="
-  grep "Input Read Pairs" /path/to/trimmed/pool_${p}_trim.log
-done
-```
+FastQC before/after: `scripts/run_fastqc_raw.sh`, `scripts/run_fastqc_trimmed.sh` → `QC/`.
 
-The `Both Surviving` line reports paired-read survival. Watch for pools that survive substantially less than the others — big spread suggests a library-quality difference worth investigating before proceeding.
-
-### 2c. STARsolo all pools (HPC, LSF array)
-
-Do this only after all trim tasks finished cleanly:
-```bash
-bsub -J "STARsolo[1-4]" < q_03_STARsolo.sh
-bjobs -w
-```
-
-When all pools show DONE:
+## 4. STARsolo (align + demultiplex + UMI count)
 
 ```bash
-# quick per-pool alignment check
-for p in 1 2 3 4; do
-  echo "=== pool $p ==="
-  grep -E "Uniquely mapped reads %|Number of input reads" \
-       /path/to/starsolo/pool_${p}/Log.final.out
-done
+cd batch && bsub -J "STARsolo[1-4]" < q_03_STARsolo.sh && cd ..
 ```
+Per pool → `starsolo/pool_N/`: `Aligned.sortedByCoord.out.bam`, `Log.final.out`,
+`Solo.out/Gene/raw/{barcodes.tsv,features.tsv,umiDedup-1MM_Directional.mtx,umiDedup-NoDedup.mtx}`.
+Key settings: `CB_UMI_Simple` (barcode R1 1–14, UMI R1 15–28), whitelist `1MM`, no cell
+filtering, `--soloStrand Forward`, `--outFilterMultimapNmax 1`, UMI dedup `1MM_Directional`
+(+ `NoDedup` for comparison). Delete `starsolo/pool_*/_STARtmp/` after the run.
 
-Alithea's July 2026 manual notes that uniquely-mapped % is "typically around 60–85% of MERCURIUS™ DRUG-seq libraries" for mammalian data; expect lower for more repetitive genomes. A big drop from other pools (e.g., one at 20% when the rest are 50%) is the red flag, more than the absolute number.
-
-### 2d. Merge pools + build QC summary
+## 5. Merge pools
 
 ```bash
-bsub < q_04_merge_pools.sh
-bjobs -w
+Rscript scripts/04_merge_pools.R       # q_04_merge_pools.sh needs its paths fixed first
 ```
+Writes to `data/processed/`: `counts_umi.rds` (canonical, UMI-collapsed),
+`counts_raw.rds` (no dedup), `sample_qc.csv` (per-sample UMIs, `frac_of_pool_median`),
+`starsolo_pool_qc.csv`, `sample_metadata.csv`. 39,756 genes × 383 samples.
 
-~10 minutes. Produces in `data/processed/`:
-- `Zea_mays_counts.txt` — UMI-collapsed count matrix (canonical, this is what downstream analyses read)
-- `Zea_mays_counts_raw.txt` — raw-read count matrix (comparison, for PCR-bias eyeballing)
-- `starsolo_pool_qc.csv` — per-pool trim + alignment + dedup metrics
+## 6. Differential expression (local)
 
-Commit + push:
-```bash
-cd <repo>
-git add data/processed/starsolo_pool_qc.csv
-git commit -m "STARsolo pipeline: pool QC summary"
-git push
-```
-
-Count-matrix `.txt` files are ~30–40 MB and gitignored; either leave them per-machine or `git add -f` if you want them tracked.
-
----
-
-## 3. Adding new samples (warm start)
-
-Say a new sequencing run produces one more R1/R2 pair per additional pool, and you've added the new sample_id rows to `data/metadata.csv` with a new `plate` value (e.g., plate=5 for a 5th pool).
-
-### 3a. Regenerate barcode files
+Copy `data/processed/counts_umi.rds` and `sample_qc.csv` locally, then:
 
 ```bash
-cd <repo>
-Rscript scripts/02_prepare_barcodes.R
+Rscript scripts/05a_DE_model_selection.R      # ~15 min; writes results/DE_v2/
+Rscript scripts/05b_B73_concordance.R         # needs spatial_choice.txt from 05a
+Rscript scripts/05b_B73_replicate_scatter.R
+Rscript scripts/05b_B73_pair_r_plot.R
+Rscript scripts/05c_pca_adjusted.R
+Rscript scripts/05d_candidate_genes.R
+Rscript scripts/05d_B73_candidate_expression.R
+Rscript scripts/05e_B73_vs_He2023a.R          # needs results/DE_v2/candidates/He2023a_B73_TPM.csv
+Rscript scripts/06_export_plant_matrices.R    # writes results/ML_export/
 ```
-Expect an additional `Wrote data/starsolo/pool_5_barcode_map.tsv` line beyond the existing pools.
 
-Update the pool-count validation in `02b_trim_pools.sh` and `03_STARsolo_per_pool.sh` — search for `^[1-4]$` in both and widen the range (e.g., `^[1-5]$`). Commit + push.
+All 05/06 scripts `source("scripts/05_DE_setup.R")`, which defines:
 
-### 3b. Trim + align only the new pool
+- **Exclusions:** samples with `frac_of_pool_median < 0.10` (8) and the empty well.
+- **Samples for DE:** group-1 sessions `1_1, 2_1, 3_1` (342 samples).
+- **Gene filter:** `filterByExpr(design = ~0 + class, min.count = 10)` → 15,024 genes; TMM.
+- **Blocking unit:** RIL/NIL line; each B73 check is its own block.
+- **Models M0–M5:** class only → + session → + plate → + session + plate →
+  + session + position → + session + plate + position (position = row + ns(column, 3)).
+
+Overrides (environment variables): `SPATIAL=spline|factor|none`, `FINAL_MODEL=M3_session_plate`,
+`N_DUPCOR` (genes for the line correlation, default 3000), `N_PERM` (B73 null, default 100).
+
+Main outputs in `results/DE_v2/`: `term_tests_M5.csv`, `BIC_model_preference.csv`,
+`fit_diagnostics.csv`, `DE_counts_descriptive.csv`, `gene_results/<contrast>__<model>.csv`,
+`all_gene_results_long.rds`, `plots/`, `B73_correlations/`, `pca_adjusted/`, `candidates/`.
+
+## 7. Spike-ins (Hazel)
 
 ```bash
-cd batch
-bsub -J "trim[5]" < q_02b_trim.sh
-# after trim[5] finishes:
-bsub -J "STARsolo[5]" < q_03_STARsolo.sh
+bsub < scripts/07a_spike_screen.sh                  # per-pool SIRV/ERCC counts (runs in ril_genotyping/, see #BSUB -cwd)
+Rscript scripts/07b_spike_summary.R                 # spike_per_well.tsv / .png, label check
+Rscript scripts/07c_spike_detection.R               # per-spike detection, ERCC dose-response
 ```
+Needs `data/external/SIRV_ERCC_multi-fasta_20250402.fasta` and
+`data/external/ERCC_Mix1_conc.tsv` (ERCC Mix 1 concentrations from Bioconductor
+`erccdashboard`). Spike-ins were added to the B73 checks only.
 
-### 3c. Rebuild the merged count matrix
+## 8. Genotyping from the same reads
 
-`04_merge_pools.R` needs updating for the new pool. Search the R script for `1:4` and change to `1:5`. Commit + push. Then:
-```bash
-bsub < q_04_merge_pools.sh
-```
+Separate project: `/rsstu/users/r/rrellan/CERCA-Cold/ril_genotyping/` (STAR two-pass +
+WASP, allele counts at PT/B73 diagnostic SNPs, HMM). It demultiplexes into
+`PTxB73xBRBseq/demux/` using `data/barcodes.tsv`, which `rerun_fixed_labels.sh` rebuilds
+in column order from the corrected metadata.
 
-Produces the same three files as before, now covering all pools.
-
----
-
-## 4. Rerunning just one pool
-
-Common case: a script edit, or one specific pool failed and you want to redo just that one without redoing the others.
+## 9. eQTL (local or Hazel)
 
 ```bash
-# rerun trim for just pool N
-bsub -J "trim[N]" < q_02b_trim.sh
-
-# rerun STARsolo for just pool N
-bsub -J "STARsolo[N]" < q_03_STARsolo.sh
+python scripts/08a_eqtl_build_inputs.py results/ML_export <genotype dir> <pheno_by_unit.tsv> results/eQTL_M5
+python scripts/08b_eqtl_scan.py results/eQTL_M5 <dkHMM results/export/genes.tsv> results/eQTL_M5 --fdr 0.05
 ```
+08a joins `plant_log2CPM_M5_adjusted.csv.gz` to the HMM PT-dosage calls on chamber position
+(run + group + row + column), applies the two sample-sheet line fixes, drops low-UMI plants and
+4 lines with poor SNP capture, and writes `plant_metadata_corrected.csv`, `eqtl_inputs.npz`,
+`markers.tsv`, `genes_expr.tsv`. 08b fits y = session + PT dosage + u (LOCO kinship) per gene ×
+marker and writes `cis_eqtl.tsv`, `trans_eqtl.tsv`, `hotspots.tsv`, `summary.txt` and figures.
+Python ≥ 3.10 with numpy, pandas, scipy.
 
-The output directory is per-pool (`trimmed/pool_N_R*.fastq.gz`, `starsolo/pool_N/`), so re-running one pool only overwrites that pool's outputs — other pools' outputs stay intact.
+## Legacy pipeline
 
-Then rerun the merge to fold the updated pool back into the combined count matrix:
-```bash
-bsub < q_04_merge_pools.sh
-```
-
----
-
-## 5. Troubleshooting
-
-### "Job exited with code 2 in ~13 seconds, empty .err, mostly empty .out"
-
-The script died in its header before printing anything. Almost always a bash `set -e` or `pipefail` failure on:
-- A hardcoded path that doesn't exist (`ls -la <path>` to confirm)
-- A missing binary (`which <tool>` in the activated conda env)
-- A pipe like `ls | head` where the leading command fails on a nonexistent path
-
-Fix: run the script with trace on an **interactive node** (never on login — HPC policy at NCSU and most other sites):
-```bash
-bsub -Is -q sara -n 2 -W 0:30 bash
-# inside interactive shell:
-cd <repo>
-module load conda
-source "$(conda info --base)/etc/profile.d/conda.sh"
-conda activate /path/to/env
-bash -x scripts/02b_trim_pools.sh <pool_N> 2>&1 | head -40
-```
-
-The line right before it silently exits is the culprit.
-
-### "EXITING because of FATAL ERROR: could not open genome file"
-
-STAR index is missing or in a different location than the script points to. Check:
-```bash
-ls -la /path/to/STAR_index/
-```
-Should list `Genome`, `SA`, `SAindex`, `genomeParameters.txt`, etc. If the dir is empty or the files are missing, the index needs rebuilding. See prerequisite 1b.
-
-### STARsolo doesn't produce Solo.out, or the counts look scrambled
-
-The R1 barcode/UMI region isn't where STARsolo expects it. Check that R1 is really the barcode read (not R2):
-```bash
-zcat /path/to/pool_R1.fastq.gz | head -2
-```
-Second line should be a full-length read where the first 28 nt is barcode(14) + UMI(14). Should NOT look like a cDNA sequence — that would suggest R1/R2 are swapped in the `readFilesIn` line of `03_STARsolo_per_pool.sh`.
-
-### Trim survival rate looks off (much lower than other pools)
-
-Check the trim log for adapter matches:
-```bash
-grep "Using" /path/to/trimmed/pool_N_trim.log
-```
-Should list ILLUMINACLIP prefix pairs + Nextera clipping sequences. If the sequences printed don't match your library's adapters (Nextera for standard BRB-seq V5B kit), the wrong adapter file was picked up — update the path in `02b_trim_pools.sh`.
-
-### "git push rejected — remote contains work that you do not have"
-
-Someone (or you from a different machine) pushed something between your local edit and your local push. Just:
-```bash
-git pull --rebase origin master
-git push origin master
-```
-
-### Job needs more time than the walltime allowed
-
-Edit the `#BSUB -W` line in the relevant `q_*.sh` wrapper (format is `HH:MM`, e.g. `-W 10:00` for 10 hours), commit, push, `git pull` on HPC, resubmit.
-
-### Killed a job by accident (Ctrl+C during copy-paste in MobaXterm)
-
-Ctrl+C in a terminal SIGINTs the running command. Copy in MobaXterm is `Ctrl+Insert` (or just select text with mouse — auto-copies by default). To restart: same `bsub` command.
+`scripts/legacy/` and `batch/legacy/` hold the earlier Buckler-lab pipeline
+(BRBseqTools demultiplex, rRNA filtering, STAR, featureCounts, UMI dedup). It is not used
+for any current result.

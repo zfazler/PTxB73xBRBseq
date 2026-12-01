@@ -1,204 +1,111 @@
-# BZeaBRBseq
+# PTxB73xBRBseq
 
-RNA-seq analysis pipeline for bulk RNA barcoding sequencing (BRB-seq) of the BZea near-isogenic introgression population. Identifies cis- and trans-eQTLs driven by teosinte introgressions into a B73 maize background.
+3′ BRB-seq of leaf tissue from B73 × Palomero Toluqueño (PT) lines backcrossed to B73
+(RILs, NILs/DHs; ~25% PT) and B73 checks, grown in a cold-chamber experiment
+(Rellán-Álvarez lab, NC State). Pipeline: barcodes → trimming → STARsolo (alignment,
+demultiplexing, UMI counting) → merge → class-level differential expression with
+limma-voom and chamber/batch adjustment.
 
-Preprocessing pipeline follows Alithea Genomics' July 2026 MERCURIUS™ BRB-seq data-analysis workflow (STARsolo-based, UMI-collapsed counts as default). The original pipeline from Jonathan Ojeda (Buckler Lab) is preserved under `scripts/legacy/` for reference.
+- 4 plates (= 4 pools), 384 wells: 383 samples + 1 empty well (plate 4, D07)
+- Kit: Alithea MERCURIUS BRB-seq (V5B barcodes); 500 ng RNA per sample
+- SIRV Set 3 (Iso Mix E0 + ERCC) spike-ins in the B73 checks only
+- Sequencing: Novogene, PE150. R1 = 14 nt barcode + 14 nt UMI; R2 = cDNA
 
-## Project structure
+Full step-by-step instructions (submit commands, inputs, outputs, reruns) are in
+[`docs/PIPELINE.md`](docs/PIPELINE.md).
 
-```
-BZeaBRBseq/
-├── data/                       # small tables + analysis outputs — tracked
-│   ├── external/               # reference genome, teogeno file — gitignored
-│   ├── processed/              # big pipeline outputs (count matrices) — gitignored
-│   ├── starsolo/               # STARsolo whitelist + per-pool barcode maps — tracked
-│   ├── barcodes.txt            # plate_pos → 14 nt barcode, per V5B kit — tracked
-│   └── FBX_*, ...              # analysis-specific data (prefixed) — tracked
-├── output/                     # figures, memos, plots — mostly gitignored
-├── scripts/                    # pipeline + local R analyses (prefixed)
-│   └── legacy/                 # Buckler-lab pipeline (BRBseqTools + STAR + featureCounts)
-├── batch/                      # LSF job wrappers
-│   ├── legacy/                 # LSF wrappers for scripts/legacy/
-│   └── logs/                   # LSF stdout/stderr — gitignored
-└── BZeaBRBseq.Rproj            # RStudio project file
-```
+## Important: sample-label correction
 
-## Naming convention
+The kit barcode list (`data/barcodes.txt`) is ordered by **row** (A01, A02, …) but the
+plates were loaded by **column** (A01, B01, …), and **plate 3 was loaded rotated 180°**.
 
-Every downstream analysis (not the main pipeline — see below) carries a **short prefix** identifying it. The rule:
+- `data/starsolo/pool_*_barcode_map.tsv` use the corrected column-order mapping
+  (the old row-order maps are kept outside git in `archive/starsolo_old_rowmajor/`).
+- `data/metadata.csv` is the corrected metadata (sample IDs stay with their wells; plant
+  information was moved). `data/metadata_original.csv` is the original, kept for the record.
+- Validated by genotype (B73 checks ~0% PT) and by spike-ins (enriched in 27/27 B73 wells
+  under corrected labels vs 3/27 under the original labels).
 
-- **Commonly-recognized abbreviations** (WGCNA, PCA, TPM, DE) may stand alone as the filename: `WGCNA.R`, `PCA.R`.
-- **Less-recognized prefixes** are followed by a descriptive suffix so a new reader knows what's inside: `SG_single_gene_analysis.R`, `EXPR_expressionAnalysis.R`, `EXPORT_for_collaborators.R`.
-- **Multi-file analyses** always use the `PREFIX_specific.ext` form: `eQ_cis.R`, `eQ_trans.R`, `FBX_analysis4_softclip_hpc.sh`.
+Anything built from the row-order map or the original metadata (including the first
+genotyping demux) must be regenerated.
 
-The **main HPC pipeline** keeps its numbered filenames (`00_clean_metadata.sh`, …, `08_trimming_stats.sh`) — the numbering is the identifier.
-
-| Prefix   | Scope |
-|----------|-------|
-| (00-08 numbered) | Main HPC pipeline stages (fastq → count matrix) |
-| `EXPR_`  | Expression heatmaps of candidate genes |
-| `DE`     | Genome-wide differential expression (edgeR) |
-| `eQ_`    | eQTL scans (cis, trans, global) |
-| `SG_`    | Single-gene deep dives (B73 vs teo, co-expression) |
-| `WGCNA`  | Weighted gene co-expression network analysis |
-| `PCA`    | PCA / batch correction |
-| `TPM`    | Counts-to-TPM conversion |
-| `EXPORT_`| Data tables for collaborators |
-| `FBX_`   | fbxl1 mapping-bias investigation (Rubén memo series) |
-| `REC_`   | One-off recovery (missing samples, etc.) |
-
-Corresponding data files carry the same prefix (`FBX_depth_matrix.tsv`, `FBX_library_sizes.csv`, etc.) so a `ls data/` groups by analysis at a glance. Shared inputs (metadata, gene lists) stay unprefixed.
-
-## HPC pipeline (STARsolo, per Alithea July 2026 workflow)
-
-Detailed usage — cold start, adding new samples, rerunning one pool, troubleshooting — lives in [`docs/PIPELINE.md`](docs/PIPELINE.md). Section below is an overview.
-
-Runs on the NCSU sara queue via LSF wrappers in `batch/`. Each script assumes `baseDir=/rsstu/users/r/rrellan/sara/RNA_Sequencing_raw/BZea_CLY23D1/NVS205B_RellanAlvarez/hannah`, `repoDir=$baseDir/BZeaBRBseq`, and the STARsolo command comes straight from Alithea's July 2026 data-analysis manual §1.4 — one alignment step handles sample-barcode demux (from R1 first 14 nt), UMI extraction (R1 nt 15–28), adapter clipping, alignment, and UMI-collapsed gene counting. Dual-dedup mode (`--soloUMIdedup "1MM_Directional NoDedup"`) emits both the UMI-collapsed and raw-read matrices in the same run.
-
-| Stage | Script | Description | Where it runs |
-|-------|--------|-------------|---------------|
-| 02  | `02_prepare_barcodes.R` | Build STARsolo barcode whitelist + per-pool barcode ↔ sample_id maps from `data/metadata.csv` + `data/barcodes.txt`. One-time (until new samples). | LOCAL or HPC |
-| 02b | `02b_trim_pools.sh POOL_N` | Trimmomatic PE on pool R1+R2 to trim the 150 PE overshoot before STARsolo (needed because Alithea's STARsolo command is tuned for ~90 nt R2, not 150 nt). Keeps R1/R2 in sync. | HPC (LSF array) |
-| 03  | `03_STARsolo_per_pool.sh POOL_N` | STARsolo alignment + demux + UMI count for one pool. Reads trimmed pool fastqs, writes to `hannah/starsolo/pool_N/Solo.out/Gene/raw/`. | HPC (LSF array) |
-| 04  | `04_merge_pools.R` | Merge per-pool `.mtx` outputs into two tab-delimited count matrices in `data/processed/`, plus a `starsolo_pool_qc.csv` summary. | HPC or LOCAL |
-
-**Submit commands** (once `02_prepare_barcodes.R` has been run and its outputs are in `data/starsolo/`):
-
-```bash
-cd batch
-bsub -J "trim[1-4]" < q_02b_trim.sh          # ~1-6 h per pool depending on size
-# wait for trim to finish, then:
-bsub -J "STARsolo[1-4]" < q_03_STARsolo.sh   # ~1.5-10 h per pool depending on size
-# wait for STARsolo to finish, then:
-bsub < q_04_merge_pools.sh                   # ~10 min
-```
-
-Pool 1 is by far the largest (~40 GB R1); pools 3–4 finish quickly. LSF array `[1-4]` fans all four pools onto separate hosts in parallel.
-
-**Outputs (canonical):**
-- `data/processed/Zea_mays_counts.txt` — UMI-collapsed count matrix (this is what downstream analyses read)
-- `data/processed/Zea_mays_counts_raw.txt` — raw-read count matrix (kept for PCR-bias comparison)
-- `data/processed/starsolo_pool_qc.csv` — per-pool trim + alignment + dedup summary
-
-**External resources the pipeline reads (not in the repo):**
-- `/rsstu/users/r/rrellan/sara/ref/STAR_index/` — lab-shared STAR index, built once from Zea mays B73 v5
-- `hannah/Zea_mays/Zea_mays.gtf` — gene annotation (also mirrored in `data/external/`)
-
-### Legacy pipeline (Buckler Lab, BRBseqTools + STAR + featureCounts)
-
-Preserved under `scripts/legacy/` (`00_clean_metadata.sh`, `02_demultiplex.sh`, `03_trimming_and_QC.sh`, `04_rRNA_filtering.sh`, `05_STAR_alignment.sh`, `06_featureCounts_Zm.R`, `07`, `08`) and `batch/legacy/`. Kept for reference — the original count matrix (raw read counts, no UMI dedup) was produced by this pipeline. Not intended to be re-run.
-
-## Downstream analyses (local R scripts)
-
-All scripts assume the working directory is the project root and read inputs from `data/`.
-
-| Script | Description |
-|--------|-------------|
-| `PCA.R` | PCA before and after plate batch correction (limma) |
-| `EXPR_expressionAnalysis.R` | Expression heatmap of candidate genes across BZea lines |
-| `DE.R` | Genome-wide differential expression (edgeR, taxa vs B73) + gene-specific modeling |
-| `eQ_cis.R` | Cis-eQTL scan using MatrixEQTL (introgression genotypes as predictors) |
-| `eQ_trans.R` | Trans-eQTL scan by source chromosome + Manhattan plots + single-gene trans scans |
-| `eQ_global.R` | Genome-wide eQTL architecture contact map, trans hotspot analysis, locus zoom |
-| `SG_single_gene_analysis.R` | Single-gene expression plots (B73 vs teosinte, colored by taxa) + co-expression |
-| `WGCNA.R` | Weighted gene co-expression network analysis |
-| `EXPORT_for_collaborators.R` | Export processed data tables for collaborators |
-| `TPM.R` | Convert raw counts to TPM using exon-merged gene lengths |
-
-### Key design notes
-
-- **Plates 1–4 only**: all scripts filter to sequenced plates 1–4.
-- **Normalization**: the eQTL scripts (`eQ_*`, `SG_*`) use raw library-size log2 CPM; the PCA / DE scripts (`PCA.R`, `EXPR_*`, `DE.R`) use edgeR TMM-normalized log2 CPM. Intentional; see per-script comments.
-- **Covariates**: eQTL scripts control for plate; `DE.R` controls for spatial position (Row + Range).
-- **Single-gene focus**: `SG_single_gene_analysis.R` has a `FOCUS_GENE` variable at the top for easy gene-by-gene work.
-
-## Side analyses (`FBX_`, `REC_`, …)
-
-Prefixed scripts and data files that don't sit on the main pipeline path. Current examples:
-
-- **FBX** — fbxl1 mapping-bias investigation with Rubén Rellán-Álvarez (memo exchange under `output/FBX_*_memo.pdf`). Sub-analyses use `FBX_analysisN_*`.
-- **REC** — one-off recovery pipeline for missing demultiplex samples.
-
-New side analyses go under a new prefix, following the same rule: single-file → `PREFIX.R`; multi-file → `PREFIX_specific.R`.
-
-## Data layout
-
-`data/` is flat with per-file prefixes; subfolders hold the large or per-machine files:
+## Repository layout
 
 ```
-data/
-├── external/                       # gitignored; obtain per host
-│   ├── Zea_mays.fasta              # from MaizeGDB
-│   ├── Zea_mays.gtf                # from MaizeGDB
-│   └── results_list_new_name.rds   # teogeno file (Rubén)
-├── processed/                      # gitignored; big regenerable outputs
-│   ├── Zea_mays_counts.txt         # STARsolo UMI-collapsed (canonical)
-│   ├── Zea_mays_counts_raw.txt     # STARsolo raw reads (comparison)
-│   ├── starsolo_pool_qc.csv        # per-pool trim + alignment + dedup metrics
-│   ├── edgeR_log2cpm_TMM_filtered.csv  # from DE.R
-│   └── edgeR_results_taxa_plus_space.csv
-├── starsolo/                       # tracked; STARsolo pipeline inputs
-│   ├── barcode_whitelist.txt       # 96 barcodes, from 02_prepare_barcodes.R
-│   └── pool_{1,2,3,4}_barcode_map.tsv  # per-pool sample_id ↔ barcode
-├── barcodes.txt                    # plate_pos ↔ 14 nt barcode (V5B kit)
-├── metadata.csv, metadata_all.csv, gene_names.csv, …   # shared (unprefixed)
-└── FBX_*.csv, FBX_*.tsv, FBX_*.bed, …                   # side-analysis data (prefixed)
+PTxB73xBRBseq/
+├── data/
+│   ├── barcodes.txt              # kit barcode list (row order, as supplied)
+│   ├── barcodes.tsv              # pool / barcode / sample__genotype map for the genotyping demux
+│   ├── metadata.csv              # corrected sample metadata (use this)
+│   ├── metadata_original.csv     # original metadata (do not use)
+│   ├── starsolo/                 # STARsolo whitelist + corrected per-pool barcode maps
+│   ├── external/                 # reference material — gitignored except ERCC_Mix1_conc.tsv
+│   └── processed/                # count matrices, sample QC — gitignored
+├── scripts/                      # pipeline + analysis scripts (numbered, see below)
+│   ├── superseded/               # earlier versions of the DE/QC scripts, kept for reference
+│   ├── inherited_BZea/           # scripts inherited from the BZea template (not used here)
+│   └── legacy/                   # pre-STARsolo pipeline (BRBseqTools + STAR + featureCounts)
+├── batch/                        # LSF wrappers (+ legacy/, inherited_BZea/)
+├── docs/PIPELINE.md              # how to run everything
+├── results/                      # analysis outputs — gitignored except README files
+└── output/                       # slides, figures — gitignored
 ```
 
-### Required inputs
+Large files live on Hazel under `/rsstu/users/r/rrellan/CERCA-Cold/PTxB73xBRBseq/`
+(`trimmed/`, `starsolo/` incl. BAMs, `demux/`, `output/spike/`) and are not in git.
 
-| File | Where it lives | Notes |
-|------|----------------|-------|
-| `data/external/Zea_mays.fasta` | not in git | Reference genome — MaizeGDB B73 v5 |
-| `data/external/Zea_mays.gtf` | not in git | Gene annotation — B73 v5 |
-| `data/external/results_list_new_name.rds` | not in git | Teosinte introgression segments per BZea genotype |
-| `data/processed/Zea_mays_counts.txt` | not in git | UMI-collapsed gene count matrix (regenerable by rerunning the STARsolo pipeline: 02b → 03 → 04) |
-| `data/starsolo/barcode_whitelist.txt` | tracked | 96 barcodes for STARsolo demux (from `02_prepare_barcodes.R`) |
-| `data/starsolo/pool_N_barcode_map.tsv` | tracked | Per-pool barcode → sample_id map (from `02_prepare_barcodes.R`) |
-| `data/barcodes.txt` | tracked | Plate-position → 14 nt barcode for the V5B kit |
-| `data/metadata.csv` | tracked | Sample metadata (sample_id, genotype, taxa, plate, Row, Range) |
-| `data/Allelic_series_for_expression.csv` | tracked | Which genotypes carry teosinte at each gene |
-| `data/candidate_genes.csv` | tracked | Candidate gene list with categories (FT, targ, GWAS, Fst) |
-| `data/gene_names.csv` | tracked | Gene ID → gene name mapping |
+## Scripts
 
-## Local ↔ HPC workflow (git-first, no WinSCP)
+| Step | Script | What it does | Runs on |
+|---|---|---|---|
+| 02 | `02_prepare_barcodes.R` | STARsolo whitelist + per-pool barcode maps from metadata + barcodes | local or Hazel |
+| 02b | `02b_trim_pools.sh` | Trimmomatic PE on each pool (R1/R2 kept in sync) | Hazel (LSF) |
+| 03 | `03_STARsolo_per_pool.sh` | STARsolo: align, demultiplex, UMI-collapse (`1MM_Directional`), count | Hazel (LSF) |
+| 04 | `04_merge_pools.R` | Merge pools → `data/processed/counts_umi.rds`, `counts_raw.rds`, `sample_qc.csv`, `starsolo_pool_qc.csv` | Hazel or local |
+| 05 | `05_DE_setup.R` | Shared setup, `source()`d by all 05 scripts: exclusions, gene filter, TMM, models M0–M5 | — |
+| 05a | `05a_DE_model_selection.R` | QC plots, PCA, spatial form, term F-tests + BIC, voom fits M0–M5, contrasts, p-value histograms, volcanoes | local |
+| 05b | `05b_B73_concordance.R` | B73 check-to-check r per model with permutation null | local |
+| 05b | `05b_B73_replicate_scatter.R`, `05b_B73_pair_r_plot.R` | B73 replicate plots (all 325 pairs) | local |
+| 05c | `05c_pca_adjusted.R` | PCA before/after removing M5 nuisance terms (375 samples) | local |
+| 05d | `05d_candidate_genes.R`, `05d_B73_candidate_expression.R` | Candidate-gene expression by class/run; B73 levels and percentiles | local |
+| 05e | `05e_B73_vs_He2023a.R` | B73 checks vs He et al. 2023 cold/recovery profiles | local |
+| 06 | `06_export_plant_matrices.R` | Plant × gene matrices (raw UMI and M5-adjusted) for ML | local |
+| 07a | `07a_spike_screen.sh` | Count SIRV/ERCC reads per barcode (25-mer screen) | Hazel (LSF) |
+| 07b | `07b_spike_summary.R` | Spike reads per well; check against B73 labels | Hazel |
+| 07c | `07c_spike_detection.R` | Per-spike detection; ERCC dose–response; SIRV E0 check | Hazel |
+| 08a | `08a_eqtl_build_inputs.py` | Join M5-adjusted expression to HMM genotypes by chamber position; kinship, markers | local or Hazel |
+| 08b | `08b_eqtl_scan.py` | Kinship mixed-model (LOCO) cis/trans eQTL scan, hotspots | local or Hazel |
+| — | `demultiplex.sh` | Per-sample cDNA FASTQs for genotyping (uses `ril_genotyping/config.sh`) | Hazel (LSF) |
 
-Both the local Windows machine and the HPC clone the same repo. HPC-side scripts write outputs directly into `hannah/BZeaBRBseq/data/` (git-tracked). Small outputs flow local ↔ HPC via `git push` / `git pull` — no WinSCP for anything under ~500 KB. Big files (fasta, gtf, count matrix) stay under `data/external` / `data/processed` and are gitignored.
+Run all scripts from the project root. 05-scripts write to `results/DE_v2/`;
+`06` writes to `results/ML_export/`; 07-scripts write to `output/spike/`; 08 to `results/eQTL_M5/`.
 
-**Typical loop for a new HPC analysis:**
+## Current DE analysis (summary)
 
-```bash
-# local: write scripts, commit, push
-git add scripts/FBX_analysisN_hpc.sh batch/q_FBX_analysisN.sh
-git commit -m "..." && git push
+- Samples: 375 pass QC (8 removed with < 10% of pool-median UMIs); DE uses the 342 from the
+  three group-1 sessions (26 B73, 51 NIL, 265 RIL), since group 2 is RIL-only.
+- Genes: edgeR `filterByExpr` (class design, `min.count = 10`) → 15,024 genes; TMM.
+- Model M5: `~ 0 + class + session + plate + row + ns(column, 3)`; terms chosen by drop-term
+  F-tests (≥ 5% of genes at FDR < 0.05). voom + class sample weights (`arrayWeights`) +
+  `duplicateCorrelation` blocking on line; robust eBayes; BH FDR < 0.05.
+- Result: RIL vs B73 2,542 DE genes; NIL vs B73 42; RIL vs NIL 1,008.
+- Pending: two sample-sheet fixes are applied in the eQTL join but not yet in `data/metadata.csv`
+  (PN3 plant at run 2, chamber 1, H1: NIL079DH → LANPT16B207; PN4_SID357: LANPT16B304 → LANPT16B366).
+  Update the metadata and rerun 04–06 to carry them into the DE.
 
-# HPC: pull, submit, wait
-cd ~/hannah/BZeaBRBseq && git pull
-cd batch && bsub < q_FBX_analysisN.sh
-bjobs -w
+## eQTL (summary)
 
-# HPC: after job finishes, commit outputs and push
-cd ~/hannah/BZeaBRBseq
-git add data/FBX_*                 # only the small pushed files
-git commit -m "FBX analysis N: HPC outputs" && git push
+318 plants × 15,346 genes × 2,063 1-Mb PT-dosage markers; rank-normalized M5-adjusted expression,
+session covariate, LOCO kinship (EMMAX-style), FDR 0.05. Details and results: `results/eQTL_M5/summary.txt`.
+Join note: on plate 3 the expression metadata numbers plants in reverse relative to the genotype
+files (expression SID*n* = genotype SID(481 − *n*)); 08a joins on chamber position instead.
 
-# local: pull, run downstream plot
-git pull
-Rscript scripts/FBX_analysisN_plot.R
-```
+## Environment
 
-## Memos
+- Hazel (NCSU, LSF). Conda env: `/usr/local/usrapps/maize/zglover/brbseq_environment/env`
+  — activate it before `bsub`.
+- STAR index: `/rsstu/users/r/rrellan/sara/ref/STAR_index` (B73 RefGen_v5, Zm00001eb.1).
+- Local R ≥ 4.4 with edgeR, limma, splines, data.table, dplyr, tidyr, ggplot2, patchwork.
 
-Memos to collaborators (Quarto markdown → HTML → PDF) live at `output/<PREFIX>_*_memo.md`. Render with:
-
-```bash
-bash scripts/render_memo.sh output/FBX_reply_memo.md
-```
-
-which produces `.html` and `.pdf` next to the source. HTML is Quarto's default Bootstrap theme; PDF is rendered by headless Chrome, matching the style of memos received from collaborators.
-
-Requires: Quarto (`quarto.org`) and Chrome installed at `C:\Program Files\Google\Chrome\Application\chrome.exe` (edit the script if elsewhere).
-
-## R dependencies
-
-`edgeR`, `limma`, `MatrixEQTL`, `Rsubread`, `rtracklayer`, `GenomicRanges`, `tidyverse`, `patchwork`, `ggrepel`, `scales`, `vroom`
+Genotyping from the same reads lives in a separate project:
+`/rsstu/users/r/rrellan/CERCA-Cold/ril_genotyping/`.

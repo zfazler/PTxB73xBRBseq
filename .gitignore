@@ -1,5 +1,5 @@
 # ==============================================================================
-# .gitignore for BZeaBRBseq
+# .gitignore for PTxB73xBRBseq
 # Repo tracks scripts, batch wrappers, and small analysis inputs.
 # Large sequence data, reference genomes, and analysis outputs stay local
 # (or on HPC) and are not tracked.
@@ -69,3 +69,36 @@ output/*
 *.fastq.gz
 SJ.out.tab
 Log.progress.out
+
+# ---------- pipeline working dirs (large; live on Hazel) ----------
+starsolo/
+trimmed/
+demux/
+QC/
+_STARtmp/
+
+# ---------- job logs ----------
+logs/
+scripts/logs/
+slurm-*.out
+*.err
+*.out
+
+# ---------- analysis outputs (regenerable) ----------
+# Ignore everything under results/ except README files. To track a key table:
+#   git add -f results/DE_v2/term_tests_M5.csv
+results/*
+!results/README.md
+!results/*/
+results/*/*
+!results/*/README.md
+
+# ---------- local archive of old outputs / superseded folders ----------
+archive/
+
+# ---------- big binary outputs anywhere ----------
+*.rds
+*.mtx
+*.csv.gz
+*.pptx
+
