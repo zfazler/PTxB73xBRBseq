@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #BSUB -J spike[1-4]
-#BSUB -cwd /rsstu/users/r/rrellan/CERCA-Cold/ril_genotyping
+#BSUB -cwd /rsstu/users/r/rrellan/CERCA-Cold/PTxB73xBRBseq
 #BSUB -n 2
 #BSUB -R "span[hosts=1] rusage[mem=8GB]"
 #BSUB -W 6:00
@@ -10,10 +10,12 @@
 # alignment). Each R2 read is checked at three 25-mer positions against all 25-mers of the 99
 # spike sequences (both strands). Output per pool: barcode, feature, reads, where feature is
 # "total" (all reads with that barcode) or a spike gene (ERCC-xxxxx / SIRVn).
-# Then: Rscript spike_summary.R
-set -euo pipefail; source /rsstu/users/r/rrellan/CERCA-Cold/ril_genotyping/config.sh
-IN=/rsstu/users/r/rrellan/CERCA-Cold/PTxB73xBRBseq/trimmed
-DATA=/rsstu/users/r/rrellan/CERCA-Cold/PTxB73xBRBseq/data
+# Submit from anywhere: bsub < scripts/07a_spike_screen.sh   then: Rscript scripts/07b_spike_summary.R
+set -euo pipefail
+PROJ=/rsstu/users/r/rrellan/CERCA-Cold/PTxB73xBRBseq
+IN=$PROJ/trimmed
+DATA=$PROJ/data
+OUT=$PROJ/output
 SPIKE_FA=$DATA/external/SIRV_ERCC_multi-fasta_20250402.fasta   # EDIT if you put it elsewhere
 pool=pool_${LSB_JOBINDEX:-1}
 mkdir -p "$OUT/spike"

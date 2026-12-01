@@ -1,14 +1,16 @@
 #!/usr/bin/env Rscript
 # Summarize spike_screen.sh output: which wells contain SIRV/ERCC reads, and do they line up
 # with the B73 checks under the original (row-order) or corrected (column-order + plate 3
-# rotated) sample labels? Run from ril_genotyping/ after all 4 spike jobs finish.
+# rotated) sample labels? Run from PTxB73xBRBseq/ after all 4 spike jobs finish:
+#   Rscript scripts/07b_spike_summary.R
 suppressPackageStartupMessages({ library(data.table); library(ggplot2) })
-data   <- "/rsstu/users/r/rrellan/CERCA-Cold/PTxB73xBRBseq/data"
-out    <- file.path(Sys.getenv("OUT", "out"), "spike")
+proj   <- "/rsstu/users/r/rrellan/CERCA-Cold/PTxB73xBRBseq"
+data   <- file.path(proj, "data")
+out    <- file.path(Sys.getenv("OUT", file.path(proj, "output")), "spike")
 bc     <- fread(file.path(data, "barcodes.txt"), col.names = c("listed_well", "barcode"))
 md_new <- fread(file.path(data, "metadata.csv"))            # corrected
 md_old <- fread(file.path(data, "metadata_original.csv"))   # what the first demux used
-for (m in list(md_new, md_old)) m[, genotype := trimws(genotype)]
+md_new[, genotype := trimws(genotype)]; md_old[, genotype := trimws(genotype)]
 
 R <- LETTERS[1:8]
 rowwise <- as.vector(t(outer(R, sprintf("%02d", 1:12), paste0)))
@@ -32,7 +34,7 @@ w[, `:=`(orig_sample = md_old$sample_id[match(paste(plate, listed_well), paste(m
          corr_geno   = md_new$genotype[match(paste(plate, physical_well), paste(md_new$plate, md_new$plate_pos))])]
 # "spiked" = far above the plate's typical well (cross-talk / index hopping gives a low floor everywhere)
 w[, floor_pct := median(spike_pct), by = plate]
-w[, spiked := spike_pct > 10 * floor_pct & spike >= 100]
+w[, spiked := spike_pct > 10 * floor_pct & spike >= 20]
 setorder(w, plate, -spike_pct)
 fwrite(w, file.path(out, "spike_per_well.tsv"), sep = "\t")
 

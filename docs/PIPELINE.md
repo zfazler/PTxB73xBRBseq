@@ -102,7 +102,7 @@ Main outputs in `results/DE_v2/`: `term_tests_M5.csv`, `BIC_model_preference.csv
 ## 7. Spike-ins (Hazel)
 
 ```bash
-bsub < scripts/07a_spike_screen.sh                  # per-pool SIRV/ERCC counts (runs in ril_genotyping/, see #BSUB -cwd)
+bsub < scripts/07a_spike_screen.sh                  # per-pool SIRV/ERCC counts → output/spike/pool_N.tsv
 Rscript scripts/07b_spike_summary.R                 # spike_per_well.tsv / .png, label check
 Rscript scripts/07c_spike_detection.R               # per-spike detection, ERCC dose-response
 ```
