@@ -108,4 +108,4 @@ files (expression SID*n* = genotype SID(481 − *n*)); 08a joins on chamber posi
 - Local R ≥ 4.4 with edgeR, limma, splines, data.table, dplyr, tidyr, ggplot2, patchwork.
 
 Genotyping from the same reads lives in a separate project:
-`/rsstu/users/r/rrellan/CERCA-Cold/ril_genotyping/`.
+`/rsstu/users/r/rrellan/CERCA-Cold/ril_genotyping_dkhmm.
